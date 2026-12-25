@@ -8,15 +8,6 @@ import Testing
 import Virtualization
 @testable import VirtualMachines
 
-@MainActor
-private struct StubHostOnlyProvider: HostOnlyNetworkProviding {
-    let makeAttachment: () throws -> VZNetworkDeviceAttachment
-
-    func makeHostOnlyAttachment() throws -> VZNetworkDeviceAttachment {
-        try makeAttachment()
-    }
-}
-
 @Suite
 @MainActor
 struct VZConfigurationBuilderTests {
@@ -153,60 +144,6 @@ struct VZConfigurationBuilderTests {
         #expect(vzConfiguration.networkDevices[1].macAddress.string.lowercased() == "02:00:00:00:00:02")
     }
 
-    @Test func buildsHostOnlyNetworkDeviceUsingProvider() throws {
-        let context = try makeStoreAndISO()
-        defer { try? FileManager.default.removeItem(at: context.root) }
-
-        let configuration = try makeConfiguration(isoURL: context.isoURL) { configuration in
-            configuration.networks = [
-                NetworkConfiguration(mode: .hostOnly, macAddress: "02:00:00:00:00:01")
-            ]
-        }
-        try context.store.create(configuration)
-
-        var calls = 0
-        let provider = StubHostOnlyProvider {
-            calls += 1
-            return VZNATNetworkDeviceAttachment()
-        }
-
-        let vzConfiguration = try VZConfigurationBuilder.makeConfiguration(
-            for: configuration,
-            directory: context.store.directoryURL(for: configuration.id),
-            hostOnlyProvider: provider
-        )
-
-        #expect(calls == 1)
-        #expect(vzConfiguration.networkDevices.count == 1)
-        #expect(vzConfiguration.networkDevices[0].macAddress.string.lowercased() == "02:00:00:00:00:01")
-    }
-
-    @Test func propagatesHostOnlyNetworkError() throws {
-        let context = try makeStoreAndISO()
-        defer { try? FileManager.default.removeItem(at: context.root) }
-
-        let configuration = try makeConfiguration(isoURL: context.isoURL) { configuration in
-            configuration.networks = [
-                NetworkConfiguration(mode: .hostOnly, macAddress: "02:00:00:00:00:01")
-            ]
-        }
-        try context.store.create(configuration)
-
-        let provider = StubHostOnlyProvider {
-            throw HostOnlyNetworkError.networkCreationFailed("VMNET_NOT_AUTHORIZED")
-        }
-
-        do {
-            _ = try VZConfigurationBuilder.makeConfiguration(
-                for: configuration,
-                directory: context.store.directoryURL(for: configuration.id),
-                hostOnlyProvider: provider
-            )
-            Issue.record("Expected host-only network creation to fail.")
-        } catch let error as HostOnlyNetworkError {
-            #expect(error.errorDescription?.contains("com.apple.vm.networking") == true)
-        }
-    }
 
     @Test func throwsWhenMediaIsMissing() throws {
         let context = try makeStoreAndISO()
@@ -224,23 +161,6 @@ struct VZConfigurationBuilderTests {
         }
     }
 
-    @Test func throwsWhenBridgedInterfaceIsUnavailable() throws {
-        let context = try makeStoreAndISO()
-        defer { try? FileManager.default.removeItem(at: context.root) }
-
-        let configuration = try makeConfiguration(isoURL: context.isoURL) { configuration in
-            configuration.networks[0].mode = .bridged
-            configuration.networks[0].interfaceIdentifier = "missing-interface"
-        }
-        try context.store.create(configuration)
-
-        #expect(throws: VMConfigurationBuilderError.self) {
-            _ = try VZConfigurationBuilder.makeConfiguration(
-                for: configuration,
-                directory: context.store.directoryURL(for: configuration.id)
-            )
-        }
-    }
 
     @Test func throwsWhenSharedDirectoryIsMissing() throws {
         let context = try makeStoreAndISO()

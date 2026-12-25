@@ -223,28 +223,6 @@ struct VMLibraryTests {
         #expect(reloadedLibrary.configurations.first?.networks.count == 2)
     }
 
-    @Test func createAcceptsHostOnlyNetworkWithoutInterfaceIdentifier() throws {
-        let context = try makeContext()
-        defer { try? FileManager.default.removeItem(at: context.root) }
-
-        var configuration = VMConfiguration.new(
-            name: "Host Only",
-            installerISO: context.isoURL,
-            cpuCount: 2,
-            memoryBytes: 2 * 1_073_741_824,
-            diskSizeBytes: 8 * 1_073_741_824
-        )
-        configuration.networks = [
-            NetworkConfiguration(mode: .hostOnly, interfaceIdentifier: nil, macAddress: "02:00:00:00:00:01")
-        ]
-
-        let created = try context.library.create(configuration: configuration)
-        let stored = try #require(context.library.configurations.first(where: { $0.id == created.id }))
-
-        #expect(stored.networks.count == 1)
-        #expect(stored.networks.first?.mode == .hostOnly)
-        #expect(stored.networks.first?.interfaceIdentifier == nil)
-    }
 
     @Test func createRejectsDuplicateMACAddress() throws {
         let context = try makeContext()

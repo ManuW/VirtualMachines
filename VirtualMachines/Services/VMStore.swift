@@ -125,6 +125,17 @@ final class VMStore {
         }
     }
 
+    /// Creates an empty directory for a QEMU virtual machine. Its disk images and
+    /// firmware variable store are prepared afterwards by `QEMUImageTools`.
+    func createQEMUDirectory(for id: UUID) throws {
+        try ensureRootDirectory()
+        let directory = directoryURL(for: id)
+        guard !FileManager.default.fileExists(atPath: directory.path) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
     func save(_ configuration: VMConfiguration) throws {
         let directory = directoryURL(for: configuration.id)
         guard FileManager.default.fileExists(atPath: directory.path) else {

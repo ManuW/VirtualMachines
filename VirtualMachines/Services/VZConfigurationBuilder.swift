@@ -5,6 +5,7 @@
 
 import Foundation
 import Virtualization
+import Darwin
 
 enum VMConfigurationBuilderError: LocalizedError {
     case invalidMachineIdentifier
@@ -14,8 +15,10 @@ enum VMConfigurationBuilderError: LocalizedError {
     case missingSharedDirectory(String)
     case invalidMACAddress(String)
     case duplicateMACAddress(String)
-    case bridgedInterfaceNotFound(String)
     case invalidShareName(String)
+    case vmnetdSocketNotFound(String)
+    case vmnetdConnectionFailed(String, String)
+    case vmnetdAttachFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -33,10 +36,14 @@ enum VMConfigurationBuilderError: LocalizedError {
             return "The MAC address \(address) is invalid."
         case .duplicateMACAddress(let address):
             return "The MAC address \(address) is assigned to more than one network interface."
-        case .bridgedInterfaceNotFound(let identifier):
-            return "The bridged network interface \(identifier) is not available."
         case .invalidShareName(let name):
             return "The shared directory name \(name) is invalid."
+        case .vmnetdSocketNotFound(let path):
+            return "The vmnetd control socket was not found at \(path). Start vmnetd first."
+        case .vmnetdConnectionFailed(let path, let reason):
+            return "Could not connect to vmnetd at \(path): \(reason)"
+        case .vmnetdAttachFailed(let reason):
+            return "vmnetd attach failed: \(reason)"
         }
     }
 }
@@ -49,10 +56,8 @@ enum VZConfigurationBuilder {
     static func makeConfiguration(
         for configuration: VMConfiguration,
         directory: URL,
-        consoleAttachment: VZSerialPortAttachment? = nil,
-        hostOnlyProvider: (any HostOnlyNetworkProviding)? = nil
+        consoleAttachment: VZSerialPortAttachment? = nil
     ) throws -> VZVirtualMachineConfiguration {
-        let hostOnlyProvider = hostOnlyProvider ?? VmnetNetworkProvider.shared
         let directory = directory.standardizedFileURL
         let result = VZVirtualMachineConfiguration()
 
@@ -68,7 +73,7 @@ enum VZConfigurationBuilder {
 
         result.bootLoader = try makeBootLoader(for: configuration, directory: directory)
         result.storageDevices = try makeStorageDevices(for: configuration, directory: directory)
-        result.networkDevices = try makeNetworkDevices(for: configuration, hostOnlyProvider: hostOnlyProvider)
+        result.networkDevices = try makeNetworkDevices(for: configuration)
         result.graphicsDevices = try makeGraphicsDevices(for: configuration)
         result.audioDevices = makeAudioDevices(for: configuration)
         result.consoleDevices = makeConsoleDevices(for: configuration, attachment: consoleAttachment)
@@ -119,10 +124,7 @@ enum VZConfigurationBuilder {
         return devices
     }
 
-    private static func makeNetworkDevices(
-        for configuration: VMConfiguration,
-        hostOnlyProvider: any HostOnlyNetworkProviding
-    ) throws -> [VZNetworkDeviceConfiguration] {
+    private static func makeNetworkDevices(for configuration: VMConfiguration) throws -> [VZNetworkDeviceConfiguration] {
         var devices: [VZNetworkDeviceConfiguration] = []
         var usedMACAddresses: Set<String> = []
 
@@ -142,22 +144,159 @@ enum VZConfigurationBuilder {
             switch settings.mode {
             case .nat:
                 device.attachment = VZNATNetworkDeviceAttachment()
-            case .hostOnly:
-                device.attachment = try hostOnlyProvider.makeHostOnlyAttachment()
-            case .bridged:
-                guard let identifier = settings.interfaceIdentifier else {
-                    throw VMConfigurationBuilderError.bridgedInterfaceNotFound("")
-                }
-                guard let interface = VZBridgedNetworkInterface.networkInterfaces.first(where: { $0.identifier == identifier }) else {
-                    throw VMConfigurationBuilderError.bridgedInterfaceNotFound(identifier)
-                }
-                device.attachment = VZBridgedNetworkDeviceAttachment(interface: interface)
+            case .hostOnly, .shared, .bridged:
+                let fd = try attachToVMNetd(settings: settings, vmName: configuration.name)
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                device.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: handle)
             }
 
             devices.append(device)
         }
 
         return devices
+    }
+
+    private static func attachToVMNetd(settings: NetworkConfiguration, vmName: String) throws -> Int32 {
+        let controlPath = settings.resolvedVMNetdControlSocketPath
+        guard FileManager.default.fileExists(atPath: controlPath) else {
+            throw VMConfigurationBuilderError.vmnetdSocketNotFound(controlPath)
+        }
+
+        // Create socketpair (datagram) for VZ <-> vmnetd
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0 else {
+            throw VMConfigurationBuilderError.vmnetdAttachFailed("socketpair failed: \(String(cString: strerror(errno)))")
+        }
+        let appFD = fds[0]
+        let daemonFD = fds[1]
+
+        // Increase buffers
+        var bufSize: Int32 = 4 * 1024 * 1024
+        setsockopt(appFD, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(appFD, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(daemonFD, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(daemonFD, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+
+        // Connect to vmnetd control socket
+        let cfd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard cfd >= 0 else {
+            close(appFD); close(daemonFD)
+            throw VMConfigurationBuilderError.vmnetdAttachFailed("socket() failed: \(String(cString: strerror(errno)))")
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let pathBytes = controlPath.utf8CString
+        guard pathBytes.count <= maxLen else {
+            close(cfd); close(appFD); close(daemonFD)
+            throw VMConfigurationBuilderError.vmnetdAttachFailed("control socket path too long")
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            let raw = UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: CChar.self)
+            pathBytes.withUnsafeBytes { src in
+                raw.initialize(from: src.bindMemory(to: CChar.self).baseAddress!, count: pathBytes.count)
+            }
+        }
+        let connectResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saptr in
+                Darwin.connect(cfd, saptr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connectResult == 0 else {
+            let reason = String(cString: strerror(errno))
+            close(cfd); close(appFD); close(daemonFD)
+            throw VMConfigurationBuilderError.vmnetdConnectionFailed(controlPath, reason)
+        }
+
+        // Send attach request with SCM_RIGHTS carrying daemonFD
+        let req: [String: Any] = ["cmd": "attach", "name": vmName, "role": "vz"]
+        guard let reqData = try? JSONSerialization.data(withJSONObject: req),
+              let reqLine = String(data: reqData, encoding: .utf8)?.appending("\n") else {
+            close(cfd); close(appFD); close(daemonFD)
+            throw VMConfigurationBuilderError.vmnetdAttachFailed("failed to encode attach request")
+        }
+
+        let sendResult = reqLine.utf8CString.dropLast().withUnsafeBytes { rawBuf -> ssize_t in
+            var iov = iovec(iov_base: UnsafeMutableRawPointer(mutating: rawBuf.baseAddress!), iov_len: rawBuf.count)
+            var msg = msghdr()
+            msg.msg_iov = withUnsafeMutablePointer(to: &iov) { $0 }
+            msg.msg_iovlen = 1
+
+            var cmsgBuf = [UInt8](repeating: 0, count: Int(CMSG_SPACE(MemoryLayout<Int32>.size)))
+            return cmsgBuf.withUnsafeMutableBytes { cRaw in
+                msg.msg_control = cRaw.baseAddress
+                msg.msg_controllen = socklen_t(cRaw.count)
+                let cmsg = CMSG_FIRSTHDR(&msg)!
+                cmsg.pointee.cmsg_level = SOL_SOCKET
+                cmsg.pointee.cmsg_type = SCM_RIGHTS
+                cmsg.pointee.cmsg_len = socklen_t(CMSG_LEN(MemoryLayout<Int32>.size))
+                let dataPtr = CMSG_DATA_MUT(cmsg)
+                dataPtr.withMemoryRebound(to: Int32.self, capacity: 1) { $0.pointee = daemonFD }
+                msg.msg_controllen = socklen_t(cmsg.pointee.cmsg_len)
+                return sendmsg(cfd, &msg, 0)
+            }
+        }
+
+        // We can close our copy of daemonFD after sending
+        close(daemonFD)
+
+        guard sendResult > 0 else {
+            let reason = String(cString: strerror(errno))
+            close(cfd); close(appFD)
+            throw VMConfigurationBuilderError.vmnetdAttachFailed("sendmsg failed: \(reason)")
+        }
+
+        // Read response line
+        var buffer = Data()
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        var response: [String: Any]? = nil
+        while response == nil {
+            let n = read(cfd, &tmp, tmp.count)
+            if n > 0 {
+                buffer.append(tmp, count: n)
+                if let nl = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer.prefix(upTo: nl)
+                    response = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
+                }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        close(cfd)
+
+        guard let response, let ok = response["ok"] as? Bool, ok else {
+            let err = (response?["error"] as? String) ?? "no valid response from vmnetd"
+            close(appFD)
+            throw VMConfigurationBuilderError.vmnetdAttachFailed(err)
+        }
+
+        return appFD
+    }
+
+    private static func CMSG_SPACE(_ len: Int) -> Int {
+        let align = MemoryLayout<Int32>.size
+        let header = MemoryLayout<cmsghdr>.size
+        return ((header + len + align - 1) / align) * align
+    }
+
+    private static func CMSG_LEN(_ len: Int) -> Int {
+        let header = MemoryLayout<cmsghdr>.size
+        return header + len
+    }
+
+    private static func CMSG_FIRSTHDR(_ msg: inout msghdr) -> UnsafeMutablePointer<cmsghdr>? {
+        guard msg.msg_controllen >= socklen_t(MemoryLayout<cmsghdr>.size) else { return nil }
+        guard let ctrl = msg.msg_control else { return nil }
+        return ctrl.assumingMemoryBound(to: cmsghdr.self)
+    }
+
+    private static func CMSG_DATA_MUT(_ cmsg: UnsafeMutablePointer<cmsghdr>) -> UnsafeMutableRawPointer {
+        return UnsafeMutableRawPointer(cmsg).advanced(by: MemoryLayout<cmsghdr>.size)
     }
 
     private static func makeGraphicsDevices(for configuration: VMConfiguration) throws -> [VZGraphicsDeviceConfiguration] {

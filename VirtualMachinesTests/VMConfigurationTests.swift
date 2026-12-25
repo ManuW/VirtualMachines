@@ -20,8 +20,7 @@ struct VMConfigurationTests {
             diskSizeBytes: 32 * 1_073_741_824,
             networks: [
                 NetworkConfiguration(
-                    mode: .bridged,
-                    interfaceIdentifier: "en0",
+                    mode: .nat,
                     macAddress: "02:00:00:00:00:01"
                 )
             ],
@@ -82,7 +81,7 @@ struct VMConfigurationTests {
             diskSizeBytes: 8 * 1_073_741_824,
             networks: [
                 NetworkConfiguration(mode: .nat, macAddress: "02:00:00:00:00:01"),
-                NetworkConfiguration(mode: .bridged, interfaceIdentifier: "en0", macAddress: "02:00:00:00:00:02")
+                NetworkConfiguration(mode: .nat, macAddress: "02:00:00:00:00:02")
             ],
             createdAt: Self.fixedDate,
             modifiedAt: Self.fixedDate
@@ -98,35 +97,6 @@ struct VMConfigurationTests {
 
         #expect(decoded == configuration)
         #expect(decoded.networks.count == 2)
-    }
-
-    @Test func codableRoundTripWithHostOnlyNetwork() throws {
-        let configuration = VMConfiguration(
-            name: "Host Only",
-            cpuCount: 2,
-            memoryBytes: 2 * 1_073_741_824,
-            diskSizeBytes: 8 * 1_073_741_824,
-            networks: [
-                NetworkConfiguration(mode: .hostOnly, macAddress: "02:00:00:00:00:01")
-            ],
-            createdAt: Self.fixedDate,
-            modifiedAt: Self.fixedDate
-        )
-
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(configuration)
-
-        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let networks = try #require(object["networks"] as? [[String: Any]])
-        #expect(networks.first?["mode"] as? String == "hostOnly")
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let decoded = try decoder.decode(VMConfiguration.self, from: data)
-
-        #expect(decoded == configuration)
-        #expect(decoded.networks.first?.mode == .hostOnly)
     }
 
     @Test func decodesLegacySingleNetworkConfiguration() throws {
@@ -164,6 +134,7 @@ struct VMConfigurationTests {
 
         #expect(decoded.schemaVersion == 1)
         #expect(decoded.networks.count == 1)
+        // Bridged networking is supported again via vmnetd, so the legacy value decodes as bridged.
         #expect(decoded.networks.first?.mode == .bridged)
         #expect(decoded.networks.first?.interfaceIdentifier == "en0")
         #expect(decoded.networks.first?.macAddress == "02:00:00:00:00:01")

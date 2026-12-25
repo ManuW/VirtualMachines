@@ -36,7 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 runtime.forceStop()
             }
 
-            for _ in 0..<50 {
+            // QEMU force stop may wait up to ~4 seconds before sending SIGKILL.
+            for _ in 0..<70 {
                 if activeRuntimes.allSatisfy({ !$0.state.isActive }) {
                     break
                 }

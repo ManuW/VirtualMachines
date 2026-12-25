@@ -9,7 +9,8 @@ struct VMListView: View {
     let library: VMLibrary
 
     @State private var selectedID: UUID?
-    @State private var isShowingCreateSheet = false
+    @State private var isShowingEngineChooser = false
+    @State private var createEngine: VMEngine?
     @State private var configurationToDelete: VMConfiguration?
     @State private var errorMessage: String?
 
@@ -34,10 +35,34 @@ struct VMListView: View {
             }
         }
         .navigationTitle("Virtual Machines")
-        .sheet(isPresented: $isShowingCreateSheet) {
-            VMEditorView(library: library) { configuration in
-                selectedID = configuration.id
+        .sheet(item: $createEngine) { engine in
+            Group {
+                switch engine {
+                case .virtualization:
+                    VMEditorView(library: library) { configuration in
+                        selectedID = configuration.id
+                    }
+                case .qemu:
+                    QEMUEditorView(library: library) { configuration in
+                        selectedID = configuration.id
+                    }
+                }
             }
+        }
+        .confirmationDialog(
+            "Choose Virtualization Engine",
+            isPresented: $isShowingEngineChooser,
+            titleVisibility: .visible
+        ) {
+            Button("Apple Virtualization") {
+                createEngine = .virtualization
+            }
+            Button("QEMU") {
+                createEngine = .qemu
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Select the engine for the new virtual machine. The engine cannot be changed later.")
         }
         .alert(
             "Delete Virtual Machine?",
@@ -92,10 +117,10 @@ struct VMListView: View {
                 ContentUnavailableView {
                     Label("No Virtual Machines", systemImage: "desktopcomputer")
                 } description: {
-                    Text("Create a virtual machine to install Linux from an ISO.")
+                    Text("Create a virtual machine with Apple Virtualization or QEMU.")
                 } actions: {
                     Button("New Virtual Machine…") {
-                        isShowingCreateSheet = true
+                        isShowingEngineChooser = true
                     }
                 }
             }
@@ -103,7 +128,7 @@ struct VMListView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    isShowingCreateSheet = true
+                    isShowingEngineChooser = true
                 } label: {
                     Label("New Virtual Machine", systemImage: "plus")
                 }
@@ -130,12 +155,15 @@ private struct VMRowView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "desktopcomputer")
+            Image(systemName: configuration.isQEMU ? "shippingbox" : "desktopcomputer")
                 .font(.title3)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(configuration.name)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(configuration.name)
+                        .lineLimit(1)
+                    EngineBadge(engine: configuration.engine)
+                }
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)

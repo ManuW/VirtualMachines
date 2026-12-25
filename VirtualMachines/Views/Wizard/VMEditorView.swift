@@ -92,10 +92,21 @@ struct VMEditorView: View {
             guard macAddresses.insert(macAddress.string.lowercased()).inserted else {
                 return "The MAC address “\(network.macAddress)” is assigned to more than one network interface."
             }
-            if network.mode == .bridged {
-                guard let identifier = network.interfaceIdentifier,
-                      VZBridgedNetworkInterface.networkInterfaces.contains(where: { $0.identifier == identifier }) else {
-                    return "Select an available bridged network interface."
+
+            if network.mode.usesVMNetd {
+                if let rawName = network.interfaceIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+                    let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+                    if rawName == "." || rawName == ".." || rawName.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+                        return "The vmnetd network name “\(rawName)” is invalid. Use letters, digits, hyphens, underscores, and dots."
+                    }
+                }
+                if let rawPath = network.vmnetdSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
+                    if !rawPath.hasPrefix("/") {
+                        return "The vmnetd control socket path “\(rawPath)” must be an absolute path."
+                    }
+                    if rawPath.utf8.count >= 104 {
+                        return "The vmnetd control socket path is too long."
+                    }
                 }
             }
         }
@@ -344,40 +355,30 @@ struct VMEditorView: View {
                     Section {
                         Picker("Mode", selection: $network.mode) {
                             Text("NAT").tag(NetworkMode.nat)
-                            Text("Host Only").tag(NetworkMode.hostOnly)
-                            Text("Bridged").tag(NetworkMode.bridged)
+                            Text("Host-Only (vmnetd)").tag(NetworkMode.hostOnly)
+                            Text("Shared (vmnetd)").tag(NetworkMode.shared)
+                            Text("Bridged (vmnetd)").tag(NetworkMode.bridged)
                         }
-                        .pickerStyle(.segmented)
+                        Text(networkModeDescription(network.mode))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
 
-                        if network.mode == .hostOnly {
-                            Text("Communicates with the Mac and other host-only virtual machines. No internet or LAN access.")
+                        if network.mode.usesVMNetd {
+                            TextField(
+                                "Network Name",
+                                text: optionalStringBinding($network.interfaceIdentifier),
+                                prompt: Text("hostonly")
+                            )
+                            Text("Name of the running vmnetd network (its --name). Leave empty to use hostonly.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("Host-only networking requires root privileges or the com.apple.vm.networking entitlement.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
 
-                        if network.mode == .bridged {
-                            let interfaces = VZBridgedNetworkInterface.networkInterfaces
-                            if interfaces.isEmpty {
-                                Text("No bridged network interfaces are available.")
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Picker(
-                                    "Host Interface",
-                                    selection: Binding(
-                                        get: { network.interfaceIdentifier },
-                                        set: { network.interfaceIdentifier = $0 }
-                                    )
-                                ) {
-                                    Text("Select Interface").tag(String?.none)
-                                    ForEach(interfaces, id: \.identifier) { interface in
-                                        Text(interfaceLabel(interface)).tag(String?.some(interface.identifier))
-                                    }
-                                }
-                            }
-                            Text("Bridged networking requires the com.apple.vm.networking entitlement.")
+                            TextField(
+                                "Control Socket",
+                                text: optionalStringBinding($network.vmnetdSocketPath),
+                                prompt: Text("/var/run/vmnetd/\(network.vmnetdNetworkName).ctl.sock")
+                            )
+                            Text("Optional override for the vmnetd control socket path.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -398,7 +399,7 @@ struct VMEditorView: View {
                     Button("Add Network Interface") {
                         draft.networks.append(NetworkConfiguration())
                     }
-                    Text("Add one interface per network. NAT shares the host's connection; host only connects to the Mac and other host-only virtual machines; bridged connects directly to a host interface.")
+                    Text("Add one interface per network. NAT shares the Mac's internet connection. Host-Only, Shared, and Bridged attach to a running vmnetd network and require vmnetd to be started first.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -647,20 +648,32 @@ struct VMEditorView: View {
         case .nat:
             return "NAT · \(network.macAddress)"
         case .hostOnly:
-            return "Host Only · \(network.macAddress)"
+            return "Host-Only (vmnetd: \(network.vmnetdNetworkName)) · \(network.macAddress)"
+        case .shared:
+            return "Shared (vmnetd: \(network.vmnetdNetworkName)) · \(network.macAddress)"
         case .bridged:
-            if let identifier = network.interfaceIdentifier {
-                return "Bridged (\(identifier)) · \(network.macAddress)"
-            }
-            return "Bridged · \(network.macAddress)"
+            return "Bridged (vmnetd: \(network.vmnetdNetworkName)) · \(network.macAddress)"
         }
     }
 
-    private func interfaceLabel(_ interface: VZBridgedNetworkInterface) -> String {
-        if let displayName = interface.localizedDisplayName, !displayName.isEmpty {
-            return "\(interface.identifier) (\(displayName))"
+    private func networkModeDescription(_ mode: NetworkMode) -> String {
+        switch mode {
+        case .nat:
+            return "Shares the Mac's internet connection. No daemon required."
+        case .hostOnly:
+            return "Private network between the VMs and the host, with DHCP from vmnetd."
+        case .shared:
+            return "NAT-style shared network provided by vmnetd."
+        case .bridged:
+            return "Bridges to a host interface configured on the vmnetd side."
         }
-        return interface.identifier
+    }
+
+    private func optionalStringBinding(_ binding: Binding<String?>) -> Binding<String> {
+        Binding(
+            get: { binding.wrappedValue ?? "" },
+            set: { binding.wrappedValue = $0.isEmpty ? nil : $0 }
+        )
     }
 
     private func uniqueShareName(base: String) -> String {

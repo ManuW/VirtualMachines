@@ -18,5 +18,9 @@ struct VirtualMachinesApp: App {
                 }
         }
         .defaultSize(width: 1000, height: 640)
+
+        Settings {
+            QEMUSettingsView()
+        }
     }
 }

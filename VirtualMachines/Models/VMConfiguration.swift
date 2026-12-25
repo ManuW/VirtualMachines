@@ -8,11 +8,15 @@ import Virtualization
 
 /// Persisted configuration of a Linux virtual machine.
 nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 4
 
     var schemaVersion: Int = VMConfiguration.currentSchemaVersion
     var id: UUID
     var name: String
+    /// Execution engine. Existing virtual machines default to Apple Virtualization.
+    var engine: VMEngine = .virtualization
+    /// QEMU-specific settings (used when `engine == .qemu`).
+    var qemu: QEMUConfiguration = .defaultConfiguration
     var cpuCount: Int
     var memoryBytes: UInt64
     var diskSizeBytes: UInt64
@@ -30,9 +34,13 @@ nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
     var createdAt: Date
     var modifiedAt: Date
 
+    var isQEMU: Bool { engine == .qemu }
+
     init(
         id: UUID = UUID(),
         name: String,
+        engine: VMEngine = .virtualization,
+        qemu: QEMUConfiguration = .defaultConfiguration,
         cpuCount: Int,
         memoryBytes: UInt64,
         diskSizeBytes: UInt64,
@@ -52,6 +60,8 @@ nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
     ) {
         self.id = id
         self.name = name
+        self.engine = engine
+        self.qemu = qemu
         self.cpuCount = cpuCount
         self.memoryBytes = memoryBytes
         self.diskSizeBytes = diskSizeBytes
@@ -74,6 +84,8 @@ nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
         case schemaVersion
         case id
         case name
+        case engine
+        case qemu
         case cpuCount
         case memoryBytes
         case diskSizeBytes
@@ -99,6 +111,8 @@ nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
+        engine = try container.decodeIfPresent(VMEngine.self, forKey: .engine) ?? .virtualization
+        qemu = try container.decodeIfPresent(QEMUConfiguration.self, forKey: .qemu) ?? .defaultConfiguration
         cpuCount = try container.decode(Int.self, forKey: .cpuCount)
         memoryBytes = try container.decode(UInt64.self, forKey: .memoryBytes)
         diskSizeBytes = try container.decode(UInt64.self, forKey: .diskSizeBytes)
@@ -141,6 +155,8 @@ nonisolated struct VMConfiguration: Codable, Identifiable, Hashable, Sendable {
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
+        try container.encode(engine, forKey: .engine)
+        try container.encode(qemu, forKey: .qemu)
         try container.encode(cpuCount, forKey: .cpuCount)
         try container.encode(memoryBytes, forKey: .memoryBytes)
         try container.encode(diskSizeBytes, forKey: .diskSizeBytes)
@@ -205,25 +221,65 @@ nonisolated struct VMMedia: Codable, Identifiable, Hashable, Sendable {
 nonisolated enum NetworkMode: String, Codable, Hashable, Sendable {
     case nat
     case hostOnly
+    case shared
     case bridged
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        self = NetworkMode(rawValue: rawValue) ?? .nat
+    }
+
+    /// Whether this mode attaches to a vmnetd daemon network instead of VZNATNetworkDeviceAttachment.
+    var usesVMNetd: Bool {
+        switch self {
+        case .nat:
+            return false
+        case .hostOnly, .shared, .bridged:
+            return true
+        }
+    }
 }
 
 nonisolated struct NetworkConfiguration: Codable, Identifiable, Hashable, Sendable {
     var id: UUID = UUID()
     var mode: NetworkMode
+    /// Bridged: host interface identifier. Daemon modes: optional vmnetd network name (default: "hostonly").
     var interfaceIdentifier: String?
     var macAddress: String
+    /// Optional override for the vmnetd control socket path. When nil, derived from network name.
+    var vmnetdSocketPath: String?
+    /// QEMU NAT only: forward this host TCP port to guest port 22 (SSH).
+    var qemuHostForwardPort: Int?
 
     init(
         id: UUID = UUID(),
         mode: NetworkMode = .nat,
         interfaceIdentifier: String? = nil,
-        macAddress: String = VZMACAddress.randomLocallyAdministered().string
+        macAddress: String = VZMACAddress.randomLocallyAdministered().string,
+        vmnetdSocketPath: String? = nil,
+        qemuHostForwardPort: Int? = nil
     ) {
         self.id = id
         self.mode = mode
         self.interfaceIdentifier = interfaceIdentifier
         self.macAddress = macAddress
+        self.vmnetdSocketPath = vmnetdSocketPath
+        self.qemuHostForwardPort = qemuHostForwardPort
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mode, interfaceIdentifier, macAddress, vmnetdSocketPath, qemuHostForwardPort
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        mode = try container.decodeIfPresent(NetworkMode.self, forKey: .mode) ?? .nat
+        interfaceIdentifier = try container.decodeIfPresent(String.self, forKey: .interfaceIdentifier)
+        macAddress = try container.decode(String.self, forKey: .macAddress)
+        vmnetdSocketPath = try container.decodeIfPresent(String.self, forKey: .vmnetdSocketPath)
+        qemuHostForwardPort = try container.decodeIfPresent(Int.self, forKey: .qemuHostForwardPort)
     }
 
     static var defaultConfiguration: NetworkConfiguration {
@@ -232,6 +288,30 @@ nonisolated struct NetworkConfiguration: Codable, Identifiable, Hashable, Sendab
             interfaceIdentifier: nil,
             macAddress: VZMACAddress.randomLocallyAdministered().string
         )
+    }
+
+    var vmnetdNetworkName: String {
+        let name = interfaceIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let name, !name.isEmpty { return name }
+        return "hostonly"
+    }
+
+    var resolvedVMNetdControlSocketPath: String {
+        if let p = vmnetdSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return p
+        }
+        return "/var/run/vmnetd/\(vmnetdNetworkName).ctl.sock"
+    }
+
+    /// Data socket used by QEMU (the control socket override is mapped to the sibling data socket).
+    var resolvedVMNetdDataSocketPath: String {
+        if let p = vmnetdSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            if p.hasSuffix(".ctl.sock") {
+                return String(p.dropLast(".ctl.sock".count)) + ".sock"
+            }
+            return p
+        }
+        return "/var/run/vmnetd/\(vmnetdNetworkName).sock"
     }
 }
 
